@@ -28,6 +28,10 @@ function clamp(n: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, n));
 }
 
+function finiteOrDefault(value: number | undefined, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+}
+
 function clamp01(n: number): number {
   return n <= 0 ? 0 : n >= 1 ? 1 : n;
 }
@@ -71,20 +75,22 @@ function random01(): number {
 }
 
 function normalizeOptions(opts: WavePathOptions): NormalizedOptions {
-  const numberPoints = clamp(
-    opts.numberPoints ?? POINT_COUNT_DEFAULT,
-    POINT_COUNT_MIN,
-    POINT_COUNT_MAX,
+  const numberPoints = Math.round(
+    clamp(
+      finiteOrDefault(opts.numberPoints, POINT_COUNT_DEFAULT),
+      POINT_COUNT_MIN,
+      POINT_COUNT_MAX,
+    ),
   );
-  const waveAmplitude = clamp(opts.waveAmplitude ?? 30, 0, 100);
+  const waveAmplitude = clamp(finiteOrDefault(opts.waveAmplitude, 30), 0, 100);
 
   return {
     svgEl: opts.svgEl,
     pathEl: opts.pathEl ?? 'path',
     numberPoints,
     waveAmplitude,
-    delayPaths: opts.delayPaths ?? 0.25,
-    duration: opts.duration ?? 1,
+    delayPaths: Math.max(0, finiteOrDefault(opts.delayPaths, 0.25)),
+    duration: Math.max(0, finiteOrDefault(opts.duration, 1)),
     isOpened: opts.isOpened ?? false,
   };
 }
@@ -132,6 +138,7 @@ export default class WavePath {
 
   private rafId: number | null = null;
   private animToken = 0;
+  private resolveAnim: (() => void) | null = null;
 
   constructor(opts: WavePathOptions) {
     const o = normalizeOptions(opts);
@@ -178,6 +185,7 @@ export default class WavePath {
       return;
     }
 
+    if (this.baseWave.length !== this.pointCount) this.computePointParams();
     this.allocateCaches();
     const stableD = this.buildCubicPath(this.flatTopPoints, this.isOpenState);
     for (let i = 0; i < this.pathCount; i++) this.setPathD(i, stableD);
@@ -225,6 +233,8 @@ export default class WavePath {
       cancelAnimationFrame(this.rafId);
       this.rafId = null;
     }
+    this.resolveAnim?.();
+    this.resolveAnim = null;
   }
 
   private resetDomRefs(): void {
@@ -453,6 +463,7 @@ export default class WavePath {
     renderAt(0);
 
     await new Promise<void>((resolve) => {
+      this.resolveAnim = resolve;
       const tick = (now: number) => {
         if (token !== this.animToken) return;
 
@@ -468,6 +479,7 @@ export default class WavePath {
 
           for (let i = 0; i < this.pathCount; i++) this.setPathD(i, endD);
 
+          this.resolveAnim = null;
           resolve();
           return;
         }
