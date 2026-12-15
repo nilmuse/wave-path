@@ -244,11 +244,20 @@ test('zero-duration layers settle at their delays without invalid coordinates', 
 test('stopped animation can restart in the opposite direction with fresh endpoints', async (t) => {
   const frames = mockFrames(t);
   const { wave, snapshot } = createWave();
-  const interrupted = wave.open();
+  let interruptedSettled = false;
+  const interrupted = wave.open().then(() => {
+    interruptedSettled = true;
+  });
   frames.frame(400);
   frames.frame(650);
   wave.stopIfActive();
   assert.equal(frames.pendingCount(), 0);
+  const stoppedPaths = snapshot();
+  await nextTurn();
+  assert.equal(interruptedSettled, true, 'stopping should resolve the interrupted transition');
+  assert.deepEqual(snapshot(), stoppedPaths, 'stopping should preserve the current geometry');
+  assert.equal(wave.isOpened, true, 'stopping should preserve the logical target state');
+  await interrupted;
 
   const restarted = wave.close();
   frames.frame(1000);
@@ -256,7 +265,74 @@ test('stopped animation can restart in the opposite direction with fresh endpoin
   await restarted;
   assertEndpoint(snapshot(), false);
   assert.equal(frames.pendingCount(), 0);
-  void interrupted;
+});
+
+for (const cancelMethod of ['init', 'destroy']) {
+  test(`${cancelMethod} resolves canceled animation promises`, async (t) => {
+    const frames = mockFrames(t);
+    for (const direction of ['open', 'close', 'toggle']) {
+      const { wave } = createWave(direction === 'close');
+      let settled = false;
+      const animation = wave[direction]().then(() => {
+        settled = true;
+      });
+      wave[cancelMethod]();
+      assert.equal(frames.pendingCount(), 0);
+      await nextTurn();
+      assert.equal(settled, true, 'canceling before the first frame should resolve the Promise');
+      await animation;
+    }
+  });
+}
+
+test('destroyed instances can init again and reproduce valid animated paths', async (t) => {
+  const frames = mockFrames(t);
+  const reference = createWave();
+  const referenceAnimation = reference.wave.open();
+  frames.frame(0);
+  frames.frame(500);
+  const expectedPaths = reference.snapshot();
+  frames.frame(1500);
+  await referenceAnimation;
+
+  const { wave, snapshot } = createWave();
+  wave.destroy();
+  wave.destroy();
+  wave.init();
+  const opening = wave.open();
+  frames.frame(2000);
+  frames.frame(2500);
+  assert.deepEqual(snapshot(), expectedPaths, 're-init should restore the original wave geometry');
+  assert.ok(snapshot().every((path) => !/NaN|Infinity/.test(path)));
+  frames.frame(3500);
+  await opening;
+  assertEndpoint(snapshot(), true);
+
+  const closing = wave.close();
+  frames.frame(4000);
+  frames.frame(5500);
+  await closing;
+  assertEndpoint(snapshot(), false);
+});
+
+test('non-finite numeric options produce valid paths and finish the transition', async (t) => {
+  const frames = mockFrames(t);
+  for (const value of [NaN, Infinity, -Infinity]) {
+    const { wave, snapshot } = createWave(false, {
+      numberPoints: value,
+      waveAmplitude: value,
+      duration: value,
+      delayPaths: value,
+    });
+    const opening = wave.open();
+    frames.frame(0);
+    frames.frame(500);
+    assert.ok(snapshot().every((path) => !/NaN|Infinity/.test(path)));
+    frames.frame(wave.totalDurationMs());
+    assert.equal(frames.pendingCount(), 0, 'fallback timing should finish instead of looping');
+    await opening;
+    assertEndpoint(snapshot(), true);
+  }
 });
 
 test('init can refresh paths and animate again without destroy', async (t) => {
