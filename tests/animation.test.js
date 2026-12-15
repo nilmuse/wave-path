@@ -62,6 +62,7 @@ function createWave(isOpened = false, options = {}) {
 
   return {
     wave,
+    paths,
     snapshot: () => paths.map((path) => path.getAttribute('d')),
   };
 }
@@ -167,5 +168,156 @@ test('zero duration and delays settle open and close without scheduling an anima
     assertEndpoint(snapshot(), direction === 'open');
     assert.ok(snapshot().every((path) => !path.includes('NaN') && !path.includes('Infinity')));
     await animation;
+  }
+});
+
+test('stable staggered layers reuse cached endpoint paths', async (t) => {
+  const frames = mockFrames(t);
+  const { wave, snapshot } = createWave();
+  let fillCount = 0;
+  let buildCount = 0;
+  const fill = wave.fillWaveAtProgress;
+  const build = wave.buildCubicPath;
+  t.mock.method(wave, 'fillWaveAtProgress', function (...args) {
+    fillCount++;
+    return fill.apply(this, args);
+  });
+  t.mock.method(wave, 'buildCubicPath', function (...args) {
+    buildCount++;
+    return build.apply(this, args);
+  });
+
+  const animation = wave.open();
+  assert.equal(fillCount, 0, 'the initial stable paths should skip wave calculation');
+  assert.equal(buildCount, 2, 'start and end paths should be built once');
+  frames.frame(400);
+  assert.equal(fillCount, 0, 'the first frame remains at progress zero');
+  frames.frame(500);
+  assert.equal(fillCount, 1, 'only the first staggered layer should be active');
+  assert.equal(buildCount, 3, 'only the active layer should build an animated path');
+  frames.frame(1900);
+  assert.equal(fillCount, 1, 'completed layers should reuse the cached endpoint');
+  assert.equal(buildCount, 3);
+  await animation;
+  assertEndpoint(snapshot(), true);
+});
+
+test('zero-delay layers share active geometry and skip stable endpoints', async (t) => {
+  const frames = mockFrames(t);
+  const { wave, snapshot } = createWave(false, { delayPaths: 0 });
+  let fillCount = 0;
+  const fill = wave.fillWaveAtProgress;
+  t.mock.method(wave, 'fillWaveAtProgress', function (...args) {
+    fillCount++;
+    return fill.apply(this, args);
+  });
+
+  const animation = wave.open();
+  assert.equal(fillCount, 0);
+  frames.frame(100);
+  frames.frame(200);
+  assert.equal(fillCount, 1, 'all layers should share the same computed path');
+  assert.ok(snapshot().every((path) => path === snapshot()[0]));
+  frames.frame(1100);
+  assert.equal(fillCount, 1, 'the endpoint frame should skip all layers');
+  await animation;
+  assertEndpoint(snapshot(), true);
+});
+
+test('zero-duration layers settle at their delays without invalid coordinates', async (t) => {
+  const frames = mockFrames(t);
+  for (const direction of ['open', 'close']) {
+    const { wave, snapshot } = createWave(direction === 'close', { duration: 0 });
+    const animation = wave[direction]();
+    const firstLayer = direction === 'open' ? 0 : 2;
+    assert.match(snapshot()[firstLayer], /^M 0 0 C /);
+    frames.frame(100);
+    frames.frame(350);
+    assert.match(snapshot()[1], /^M 0 0 C /);
+    assert.ok(snapshot().every((path) => !path.includes('NaN') && !path.includes('Infinity')));
+    frames.frame(600);
+    await animation;
+    assertEndpoint(snapshot(), direction === 'open');
+  }
+});
+
+test('stopped animation can restart in the opposite direction with fresh endpoints', async (t) => {
+  const frames = mockFrames(t);
+  const { wave, snapshot } = createWave();
+  const interrupted = wave.open();
+  frames.frame(400);
+  frames.frame(650);
+  wave.stopIfActive();
+  assert.equal(frames.pendingCount(), 0);
+
+  const restarted = wave.close();
+  frames.frame(1000);
+  frames.frame(2500);
+  await restarted;
+  assertEndpoint(snapshot(), false);
+  assert.equal(frames.pendingCount(), 0);
+  void interrupted;
+});
+
+test('init can refresh paths and animate again without destroy', async (t) => {
+  const frames = mockFrames(t);
+  const { wave, paths, snapshot } = createWave();
+  const opening = wave.open();
+  frames.frame(100);
+  frames.frame(1600);
+  await opening;
+  assertEndpoint(snapshot(), true);
+
+  const attributes = new Map();
+  paths.push({
+    setAttribute(name, value) {
+      attributes.set(name, value);
+    },
+    getAttribute(name) {
+      return attributes.get(name);
+    },
+  });
+  wave.init();
+  assert.equal(snapshot().length, 4);
+  assertEndpoint(snapshot(), true);
+
+  const closing = wave.close();
+  frames.frame(2000);
+  frames.frame(3750);
+  await closing;
+  assertEndpoint(snapshot(), false);
+});
+
+test('30 Hz and irregular frame schedules produce the same paths at matching times', async (t) => {
+  const frames = mockFrames(t);
+
+  for (const direction of ['open', 'close']) {
+    const sampleSchedule = async (elapsedTimes) => {
+      const { wave, snapshot } = createWave(direction === 'close');
+      const animation = wave[direction]();
+      const samples = new Map();
+      frames.frame(400);
+      for (const elapsed of elapsedTimes) {
+        frames.frame(400 + elapsed);
+        if (elapsed === 500 || elapsed === 1000 || elapsed === 1500) {
+          samples.set(elapsed, snapshot());
+        }
+      }
+      await animation;
+      return samples;
+    };
+
+    const thirtyHzTimes = Array.from({ length: 45 }, (_, index) => ((index + 1) * 1000) / 30);
+    const irregularTimes = [33, 117, 250, 333, 500, 731, 1000, 1111, 1420, 1500];
+    const thirtyHz = await sampleSchedule(thirtyHzTimes);
+    const irregular = await sampleSchedule(irregularTimes);
+
+    for (const elapsed of [500, 1000, 1500]) {
+      assert.deepEqual(
+        thirtyHz.get(elapsed),
+        irregular.get(elapsed),
+        `${direction} at ${elapsed} ms`,
+      );
+    }
   }
 });
