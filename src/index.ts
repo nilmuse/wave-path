@@ -124,6 +124,8 @@ export default class WavePath {
   private tValues: Float32Array = new Float32Array(0);
   private envValues: Float32Array = new Float32Array(0);
   private baseWave: Float32Array = new Float32Array(0);
+  private maxPositive = 0;
+  private maxNegative = 0;
   private readonly flatTopPoints: Float32Array;
 
   private isOpenState: boolean;
@@ -326,8 +328,13 @@ export default class WavePath {
       maxAbs = Math.max(maxAbs, Math.abs(value));
     }
 
-    if (maxAbs > 1) {
-      for (let i = 0; i < n; i++) this.baseWave[i] /= maxAbs;
+    this.maxPositive = 0;
+    this.maxNegative = 0;
+    for (let i = 0; i < n; i++) {
+      if (maxAbs > 1) this.baseWave[i] /= maxAbs;
+      const value = this.baseWave[i];
+      this.maxPositive = Math.max(this.maxPositive, value);
+      this.maxNegative = Math.max(this.maxNegative, -value);
     }
   }
 
@@ -341,16 +348,8 @@ export default class WavePath {
     const maxUp = PERCENT_MAX - lift;
     const maxDown = lift - PERCENT_MIN;
 
-    let upperLimit = Infinity;
-    let lowerLimit = Infinity;
-
-    for (let i = 0; i < this.pointCount; i++) {
-      const b = this.baseWave[i];
-      if (b === 0) continue;
-
-      if (b > 0) upperLimit = Math.min(upperLimit, maxUp / b);
-      else lowerLimit = Math.min(lowerLimit, maxDown / -b);
-    }
+    const upperLimit = this.maxPositive > 0 ? maxUp / this.maxPositive : Infinity;
+    const lowerLimit = this.maxNegative > 0 ? maxDown / this.maxNegative : Infinity;
 
     let limit = Math.min(upperLimit, lowerLimit);
     if (Number.isFinite(limit)) {
@@ -403,16 +402,19 @@ export default class WavePath {
 
     this.cancelAnim();
     this.rollWaveProfile();
+    const endD = this.buildCubicPath(this.flatTopPoints, opened);
 
     const total = this.durationSec + this.pathDelay * (this.pathCount - 1);
     const totalMs = total * 1000;
 
     if (totalMs <= 0) {
-      const stableD = this.buildCubicPath(this.flatTopPoints, opened);
-      for (let i = 0; i < this.pathCount; i++) this.setPathD(i, stableD);
+      for (let i = 0; i < this.pathCount; i++) this.setPathD(i, endD);
       return;
     }
 
+    const startPoints = this.yBuffers[0];
+    startPoints.fill(PERCENT_MAX);
+    const startD = this.buildCubicPath(startPoints, opened);
     const token = ++this.animToken;
     let start: number | null = null;
 
@@ -420,10 +422,25 @@ export default class WavePath {
       const tNow = clamp01(globalP) * total;
 
       for (let i = 0; i < this.pathCount; i++) {
+        if (i > 0 && this.pathDelay === 0) {
+          this.setPathD(i, this.prevPathD[0]);
+          continue;
+        }
+
         const layerIndex = opened ? i : this.pathCount - i - 1;
         const layerDelay = this.pathDelay * layerIndex;
 
-        const localP = clamp01((tNow - layerDelay) / this.durationSec);
+        const localP =
+          this.durationSec === 0
+            ? tNow >= layerDelay
+              ? 1
+              : 0
+            : clamp01((tNow - layerDelay) / this.durationSec);
+
+        if (localP <= 0 || localP >= 1) {
+          this.setPathD(i, localP <= 0 ? startD : endD);
+          continue;
+        }
 
         const y = this.yBuffers[i];
         this.fillWaveAtProgress(y, localP);
@@ -449,8 +466,7 @@ export default class WavePath {
         if (p >= 1) {
           this.rafId = null;
 
-          const stableD = this.buildCubicPath(this.flatTopPoints, opened);
-          for (let i = 0; i < this.pathCount; i++) this.setPathD(i, stableD);
+          for (let i = 0; i < this.pathCount; i++) this.setPathD(i, endD);
 
           resolve();
           return;
