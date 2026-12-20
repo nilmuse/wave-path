@@ -3,6 +3,8 @@ import test from 'node:test';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import WavePath from '../dist/index.js';
 
+const SVG_NAMESPACE = 'http://www.w3.org/2000/svg';
+
 function mockGlobal(t, name, value) {
   const descriptor = Object.getOwnPropertyDescriptor(globalThis, name);
   Object.defineProperty(globalThis, name, { configurable: true, writable: true, value });
@@ -43,6 +45,8 @@ function createWave(isOpened = false, options = {}) {
   const paths = Array.from({ length: 3 }, () => {
     const attributes = new Map();
     return {
+      namespaceURI: SVG_NAMESPACE,
+      localName: 'path',
       setAttribute(name, value) {
         attributes.set(name, value);
       },
@@ -51,8 +55,9 @@ function createWave(isOpened = false, options = {}) {
       },
     };
   });
+  const svg = { namespaceURI: SVG_NAMESPACE, localName: 'svg', querySelectorAll: () => paths };
   const wave = new WavePath({
-    svgEl: { querySelectorAll: () => paths },
+    svgEl: svg,
     duration: 1,
     delayPaths: 0.25,
     isOpened,
@@ -62,6 +67,7 @@ function createWave(isOpened = false, options = {}) {
 
   return {
     wave,
+    svg,
     paths,
     snapshot: () => paths.map((path) => path.getAttribute('d')),
   };
@@ -75,6 +81,283 @@ function assertEndpoint(paths, opened) {
   assert.match(paths[0], /^M 0 0 C /);
   assert.ok(paths[0].endsWith(`V ${opened ? 100 : 0} H 0`));
 }
+
+test('total duration is zero without initialized paths and after destroy', (t) => {
+  let svg = null;
+  mockGlobal(t, 'document', { querySelector: () => svg });
+  const wave = new WavePath({ svgEl: '#overlay', duration: 0.1, delayPaths: 0.25 });
+  assert.equal(wave.totalDurationMs(), 0, 'before init');
+  wave.init();
+  assert.equal(wave.totalDurationMs(), 0, 'missing SVG');
+  svg = { namespaceURI: SVG_NAMESPACE, localName: 'svg', querySelectorAll: () => [] };
+  wave.init();
+  assert.equal(wave.totalDurationMs(), 0, 'empty SVG');
+
+  const { wave: populated, paths } = createWave();
+  assert.equal(populated.totalDurationMs(), 1500, 'three layers');
+  paths.length = 1;
+  populated.init();
+  assert.equal(populated.totalDurationMs(), 1000, 'one layer has no delay');
+  populated.destroy();
+  assert.equal(populated.totalDurationMs(), 0, 'after destroy');
+});
+
+test('overflowing timing uses defaults while large representable timing is preserved', async (t) => {
+  const frames = mockFrames(t);
+  const defaultPaths = new Map();
+  for (const direction of ['open', 'close']) {
+    const { wave, snapshot } = createWave(direction === 'close');
+    const animation = wave[direction]();
+    frames.frame(0);
+    frames.frame(750);
+    defaultPaths.set(direction, snapshot());
+    wave.stopIfActive();
+    await animation;
+  }
+  const cases = [
+    { duration: Number.MAX_VALUE, delayPaths: 0, expected: 1500 },
+    { duration: 0, delayPaths: Number.MAX_VALUE, expected: 1500 },
+    { duration: Number.MAX_VALUE / 800, delayPaths: 0, expected: 1500 },
+    { duration: 0, delayPaths: Number.MAX_VALUE / 1500, expected: 1500 },
+    {
+      duration: Number.MAX_VALUE / 2000,
+      delayPaths: Number.MAX_VALUE / 2000,
+      expected: 1500,
+    },
+    { duration: Number.MAX_VALUE / 2000, delayPaths: 0 },
+    { duration: 0, delayPaths: Number.MAX_VALUE / 4000 },
+  ];
+
+  for (const { duration, delayPaths, expected } of cases) {
+    for (const direction of ['open', 'close']) {
+      const { wave, snapshot } = createWave(direction === 'close', { duration, delayPaths });
+      const totalMs = expected ?? Math.round((duration + 2 * delayPaths) * 1000);
+      assert.equal(wave.totalDurationMs(), totalMs);
+      assert.ok(Number.isFinite(totalMs));
+      const animation = wave[direction]();
+      frames.frame(0);
+      frames.frame(totalMs / 2);
+      assert.ok(snapshot().every((path) => !/NaN|Infinity/.test(path)));
+      if (expected !== undefined) assert.deepEqual(snapshot(), defaultPaths.get(direction));
+      frames.frame(totalMs);
+      assert.equal(frames.pendingCount(), 0, 'timing must finish instead of looping');
+      await animation;
+      assertEndpoint(snapshot(), direction === 'open');
+    }
+  }
+});
+
+for (const direction of ['open', 'close']) {
+  test(`${direction} is a no-op at its initialized and completed endpoint`, async (t) => {
+    const frames = mockFrames(t);
+    const { wave, paths, snapshot } = createWave(direction === 'open');
+    const stablePaths = snapshot();
+    const writes = paths.map((path) => t.mock.method(path, 'setAttribute'));
+    const repeated = wave[direction]();
+    assert.equal(frames.pendingCount(), 0);
+    assert.deepEqual(snapshot(), stablePaths);
+    assert.ok(writes.every((write) => write.mock.callCount() === 0));
+    await repeated;
+
+    for (const method of [direction === 'open' ? 'close' : 'open', direction]) {
+      const animation = wave[method]();
+      frames.frame(0);
+      frames.frame(1500);
+      await animation;
+    }
+    const completedPaths = snapshot();
+    const writeCount = writes.reduce((sum, write) => sum + write.mock.callCount(), 0);
+    const completedRepeat = wave[direction]();
+    assert.equal(frames.pendingCount(), 0);
+    assert.deepEqual(snapshot(), completedPaths);
+    assert.equal(
+      writes.reduce((sum, write) => sum + write.mock.callCount(), 0),
+      writeCount,
+    );
+    await completedRepeat;
+  });
+
+  test(`${direction} can reach the same target after stopping before or during RAF`, async (t) => {
+    const frames = mockFrames(t);
+    for (const advance of [false, true]) {
+      const { wave, snapshot } = createWave(direction === 'close');
+      const interrupted = wave[direction]();
+      if (advance) {
+        frames.frame(0);
+        frames.frame(500);
+      }
+      wave.stopIfActive();
+      const stoppedPaths = snapshot();
+      await interrupted;
+      assert.deepEqual(snapshot(), stoppedPaths);
+      assert.equal(wave.isOpened, direction === 'open');
+      const restarted = wave[direction]();
+      assert.equal(frames.pendingCount(), 1, 'an interrupted target is not a settled endpoint');
+      frames.frame(2000);
+      frames.frame(3500);
+      await restarted;
+      assertEndpoint(snapshot(), direction === 'open');
+    }
+  });
+
+  test(`${direction} resumes and reverses the stopped geometry on the remaining timeline`, async (t) => {
+    const frames = mockFrames(t);
+    let phase = 0;
+    t.mock.method(Math, 'random', () => (phase++ % 10) / 10);
+    for (const delayPaths of [0, 0.25]) {
+      for (const reverse of [false, true]) {
+        for (const elapsed of [0, 400]) {
+          const { wave, snapshot } = createWave(direction === 'close', { delayPaths });
+          const fullDuration = wave.totalDurationMs();
+          const original = wave[direction]();
+          if (elapsed > 0) {
+            frames.frame(100);
+            frames.frame(100 + elapsed);
+          }
+          wave.stopIfActive();
+          await original;
+          const stoppedPaths = snapshot();
+          const target = reverse ? (direction === 'open' ? 'close' : 'open') : direction;
+          const remaining = reverse ? elapsed : fullDuration - elapsed;
+          const resumed = wave[target]();
+          assert.equal(wave.totalDurationMs(), fullDuration);
+          if (remaining > 0) {
+            assert.deepEqual(snapshot(), stoppedPaths, 'the restart must preserve every path');
+            frames.frame(2000);
+            assert.deepEqual(snapshot(), stoppedPaths, 'the first RAF must preserve every path');
+            frames.frame(2000 + remaining - 1);
+            assert.equal(frames.pendingCount(), 1, 'the remaining timeline is not yet complete');
+            frames.frame(2000 + remaining);
+          }
+          assert.equal(frames.pendingCount(), 0);
+          await resumed;
+          assertEndpoint(snapshot(), target === 'open');
+          assert.equal(wave.isOpened, target === 'open');
+        }
+      }
+    }
+  });
+}
+
+test('toggle preserves ignored calls during transitions and changes settled endpoints', async (t) => {
+  const frames = mockFrames(t);
+  const { wave, snapshot } = createWave();
+  for (const opened of [true, false]) {
+    const animation = wave.toggle();
+    const startPaths = snapshot();
+    for (const method of ['open', 'close', 'toggle']) {
+      await wave[method]();
+      assert.equal(wave.isOpened, opened);
+      assert.deepEqual(snapshot(), startPaths);
+      assert.equal(frames.pendingCount(), 1);
+    }
+    frames.frame(0);
+    frames.frame(1500);
+    await animation;
+    assertEndpoint(snapshot(), opened);
+  }
+});
+
+test('targets without paths are applied on init and reset by destroy or empty init', async (t) => {
+  const frames = mockFrames(t);
+  const { wave, paths, snapshot } = createWave();
+  wave.destroy();
+  const uninitialized = new WavePath({
+    svgEl: { namespaceURI: SVG_NAMESPACE, localName: 'svg', querySelectorAll: () => paths },
+  });
+  for (const instance of [uninitialized, wave]) {
+    for (const method of ['open', 'close', 'toggle']) {
+      await instance[method]();
+      assert.equal(frames.pendingCount(), 0);
+      assert.equal(instance.totalDurationMs(), 0);
+    }
+  }
+  wave.init();
+  assertEndpoint(snapshot(), true);
+  await wave.open();
+  assert.equal(frames.pendingCount(), 0);
+
+  const closing = wave.close();
+  wave.init();
+  await closing;
+  assertEndpoint(snapshot(), false);
+  await wave.close();
+  assert.equal(frames.pendingCount(), 0);
+
+  paths.length = 0;
+  wave.init();
+  await wave.open();
+  assert.equal(frames.pendingCount(), 0);
+  assert.equal(wave.isOpened, true);
+  assert.equal(wave.totalDurationMs(), 0);
+});
+
+test('init rejects HTML roots and filters non-path or non-SVG matches', () => {
+  const { wave, paths } = createWave();
+  const invalid = [
+    { namespaceURI: 'http://www.w3.org/1999/xhtml', localName: 'path' },
+    { namespaceURI: SVG_NAMESPACE, localName: 'rect' },
+  ].map((node) => ({
+    ...node,
+    setAttribute() {
+      assert.fail('invalid nodes must not receive d attributes');
+    },
+  }));
+  paths.push(...invalid);
+  wave.init();
+  assert.equal(wave.totalDurationMs(), 1500);
+
+  const htmlRoot = new WavePath({
+    svgEl: {
+      namespaceURI: 'http://www.w3.org/1999/xhtml',
+      localName: 'div',
+      querySelectorAll: () => invalid,
+    },
+  });
+  htmlRoot.init();
+  assert.equal(htmlRoot.totalDurationMs(), 0);
+});
+
+for (const failingQuery of ['svg', 'paths']) {
+  test(`failed ${failingQuery} selection during init cancels RAF and clears active references`, async (t) => {
+    const frames = mockFrames(t);
+    const fixture = createWave();
+    let fail = false;
+    const query = () => {
+      if (fail) throw new DOMException('Invalid selector', 'SyntaxError');
+      return failingQuery === 'svg' ? fixture.svg : fixture.paths;
+    };
+    mockGlobal(t, 'document', { querySelector: query });
+    if (failingQuery === 'paths') t.mock.method(fixture.svg, 'querySelectorAll', query);
+    const wave = new WavePath({ svgEl: failingQuery === 'svg' ? '#overlay' : fixture.svg });
+    wave.init();
+    const animation = wave.open();
+    frames.frame(0);
+    frames.frame(500);
+    const stoppedPaths = fixture.snapshot();
+    fail = true;
+    assert.throws(() => wave.init(), { name: 'SyntaxError' });
+    assert.equal(frames.pendingCount(), 0);
+    await animation;
+    assert.equal(wave.totalDurationMs(), 0);
+    await wave.close();
+    assert.equal(frames.pendingCount(), 0);
+    assert.deepEqual(fixture.snapshot(), stoppedPaths);
+    fail = false;
+    wave.init();
+    assertEndpoint(fixture.snapshot(), false);
+  });
+}
+
+test('selector init without a document stays uninitialized', async (t) => {
+  const frames = mockFrames(t);
+  mockGlobal(t, 'document', undefined);
+  const wave = new WavePath({ svgEl: '#overlay' });
+  wave.init();
+  await wave.open();
+  assert.equal(wave.totalDurationMs(), 0);
+  assert.equal(frames.pendingCount(), 0);
+});
 
 for (const direction of ['open', 'close']) {
   test(`${direction} preserves the beginning after a delayed first frame and staggers layers`, async (t) => {
@@ -241,7 +524,7 @@ test('zero-duration layers settle at their delays without invalid coordinates', 
   }
 });
 
-test('stopped animation can restart in the opposite direction with fresh endpoints', async (t) => {
+test('stopped animation resolves its promise and reaches the opposite endpoint', async (t) => {
   const frames = mockFrames(t);
   const { wave, snapshot } = createWave();
   let interruptedSettled = false;
@@ -325,6 +608,7 @@ test('non-finite numeric options produce valid paths and finish the transition',
       delayPaths: value,
     });
     const opening = wave.open();
+    assert.equal(wave.totalDurationMs(), 1500);
     frames.frame(0);
     frames.frame(500);
     assert.ok(snapshot().every((path) => !/NaN|Infinity/.test(path)));
@@ -346,6 +630,8 @@ test('init can refresh paths and animate again without destroy', async (t) => {
 
   const attributes = new Map();
   paths.push({
+    namespaceURI: SVG_NAMESPACE,
+    localName: 'path',
     setAttribute(name, value) {
       attributes.set(name, value);
     },

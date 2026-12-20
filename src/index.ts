@@ -23,6 +23,9 @@ const PERCENT_MAX = 100;
 const POINT_COUNT_MIN = 3;
 const POINT_COUNT_MAX = 32;
 const POINT_COUNT_DEFAULT = 4;
+const DURATION_DEFAULT = 1;
+const PATH_DELAY_DEFAULT = 0.25;
+const SVG_NAMESPACE = 'http://www.w3.org/2000/svg';
 
 function clamp(n: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, n));
@@ -89,8 +92,8 @@ function normalizeOptions(opts: WavePathOptions): NormalizedOptions {
     pathEl: opts.pathEl ?? 'path',
     numberPoints,
     waveAmplitude,
-    delayPaths: Math.max(0, finiteOrDefault(opts.delayPaths, 0.25)),
-    duration: Math.max(0, finiteOrDefault(opts.duration, 1)),
+    delayPaths: Math.max(0, finiteOrDefault(opts.delayPaths, PATH_DELAY_DEFAULT)),
+    duration: Math.max(0, finiteOrDefault(opts.duration, DURATION_DEFAULT)),
     isOpened: opts.isOpened ?? false,
   };
 }
@@ -135,6 +138,8 @@ export default class WavePath {
   private readonly flatTopPoints: Float32Array;
 
   private isOpenState: boolean;
+  private settledState: boolean | null = null;
+  private transition: { opened: boolean; progress: number } | null = null;
 
   private rafId: number | null = null;
   private animToken = 0;
@@ -164,31 +169,34 @@ export default class WavePath {
   }
 
   public init(): void {
-    this.svg =
+    this.cancelAnim();
+    this.resetDomRefs();
+
+    const svg =
       typeof this.svgRef === 'string'
-        ? document.querySelector<SVGElement>(this.svgRef)
+        ? typeof document === 'undefined'
+          ? null
+          : document.querySelector<SVGElement>(this.svgRef)
         : (this.svgRef ?? null);
 
-    if (!this.svg) {
-      this.resetDomRefs();
-      this.cancelAnim();
-      return;
-    }
+    if (svg?.namespaceURI !== SVG_NAMESPACE) return;
 
-    this.pathEls = Array.from(this.svg.querySelectorAll<SVGPathElement>(this.pathSelector));
-    this.pathCount = this.pathEls.length;
+    const paths = Array.from(svg.querySelectorAll(this.pathSelector)).filter(
+      (path): path is SVGPathElement =>
+        path.namespaceURI === SVG_NAMESPACE && path.localName === 'path',
+    );
 
-    this.cancelAnim();
+    if (paths.length === 0) return;
 
-    if (this.pathCount === 0) {
-      this.resetDomRefs();
-      return;
-    }
+    this.svg = svg;
+    this.pathEls = paths;
+    this.pathCount = paths.length;
 
     if (this.baseWave.length !== this.pointCount) this.computePointParams();
     this.allocateCaches();
     const stableD = this.buildCubicPath(this.flatTopPoints, this.isOpenState);
     for (let i = 0; i < this.pathCount; i++) this.setPathD(i, stableD);
+    this.settledState = this.isOpenState;
   }
 
   public async open(): Promise<void> {
@@ -210,7 +218,7 @@ export default class WavePath {
   }
 
   public totalDurationMs(): number {
-    return Math.round((this.durationSec + this.pathDelay * (this.pathCount - 1)) * 1000);
+    return this.pathCount === 0 ? 0 : Math.round(this.getTiming().total * 1000);
   }
 
   public stopIfActive(): void {
@@ -225,6 +233,18 @@ export default class WavePath {
 
   private isAnimating(): boolean {
     return this.rafId != null;
+  }
+
+  private getTiming(): { duration: number; delay: number; total: number } {
+    let duration = this.durationSec;
+    let delay = this.pathDelay;
+    let total = duration + delay * (this.pathCount - 1);
+    if (!Number.isFinite(total * 1000)) {
+      duration = DURATION_DEFAULT;
+      delay = PATH_DELAY_DEFAULT;
+      total = duration + delay * (this.pathCount - 1);
+    }
+    return { duration, delay, total };
   }
 
   private cancelAnim(): void {
@@ -242,6 +262,8 @@ export default class WavePath {
     this.pathEls = [];
     this.pathCount = 0;
     this.prevPathD = [];
+    this.settledState = null;
+    this.transition = null;
   }
 
   private resetCaches(): void {
@@ -408,44 +430,50 @@ export default class WavePath {
   }
 
   private async playProgress(opened: boolean): Promise<void> {
-    if (!this.svg || this.pathCount === 0) return;
+    if (!this.svg || this.pathCount === 0 || this.settledState === opened) return;
 
     this.cancelAnim();
-    this.rollWaveProfile();
-    const endD = this.buildCubicPath(this.flatTopPoints, opened);
+    this.settledState = null;
+    const transition = this.transition ?? { opened, progress: 0 };
+    if (!this.transition) this.rollWaveProfile();
+    this.transition = transition;
+    const from = transition.progress;
+    const target = opened === transition.opened ? 1 : 0;
+    const endD = this.buildCubicPath(this.flatTopPoints, transition.opened);
+    const targetD =
+      opened === transition.opened ? endD : this.buildCubicPath(this.flatTopPoints, opened);
 
-    const total = this.durationSec + this.pathDelay * (this.pathCount - 1);
-    const totalMs = total * 1000;
+    const { duration, delay, total } = this.getTiming();
+    const totalMs = Math.abs(target - from) * (total * 1000);
 
     if (totalMs <= 0) {
-      for (let i = 0; i < this.pathCount; i++) this.setPathD(i, endD);
+      for (let i = 0; i < this.pathCount; i++) this.setPathD(i, targetD);
+      this.settledState = opened;
+      this.transition = null;
       return;
     }
 
     const startPoints = this.yBuffers[0];
     startPoints.fill(PERCENT_MAX);
-    const startD = this.buildCubicPath(startPoints, opened);
+    const startD = this.buildCubicPath(startPoints, transition.opened);
     const token = ++this.animToken;
     let start: number | null = null;
 
     const renderAt = (globalP: number): void => {
-      const tNow = clamp01(globalP) * total;
+      transition.progress = clamp01(globalP);
+      const tNow = transition.progress * total;
 
       for (let i = 0; i < this.pathCount; i++) {
-        if (i > 0 && this.pathDelay === 0) {
+        if (i > 0 && delay === 0) {
           this.setPathD(i, this.prevPathD[0]);
           continue;
         }
 
-        const layerIndex = opened ? i : this.pathCount - i - 1;
-        const layerDelay = this.pathDelay * layerIndex;
+        const layerIndex = transition.opened ? i : this.pathCount - i - 1;
+        const layerDelay = delay * layerIndex;
 
         const localP =
-          this.durationSec === 0
-            ? tNow >= layerDelay
-              ? 1
-              : 0
-            : clamp01((tNow - layerDelay) / this.durationSec);
+          duration === 0 ? (tNow >= layerDelay ? 1 : 0) : clamp01((tNow - layerDelay) / duration);
 
         if (localP <= 0 || localP >= 1) {
           this.setPathD(i, localP <= 0 ? startD : endD);
@@ -455,12 +483,12 @@ export default class WavePath {
         const y = this.yBuffers[i];
         this.fillWaveAtProgress(y, localP);
 
-        const d = this.buildCubicPath(y, opened);
+        const d = this.buildCubicPath(y, transition.opened);
         this.setPathD(i, d);
       }
     };
 
-    renderAt(0);
+    renderAt(from);
 
     await new Promise<void>((resolve) => {
       this.resolveAnim = resolve;
@@ -472,12 +500,14 @@ export default class WavePath {
         const elapsed = now - start;
         const p = elapsed / totalMs;
 
-        renderAt(p);
+        renderAt(from + (target - from) * clamp01(p));
 
         if (p >= 1) {
           this.rafId = null;
 
-          for (let i = 0; i < this.pathCount; i++) this.setPathD(i, endD);
+          for (let i = 0; i < this.pathCount; i++) this.setPathD(i, targetD);
+          this.settledState = opened;
+          this.transition = null;
 
           this.resolveAnim = null;
           resolve();
