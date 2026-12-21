@@ -1,8 +1,8 @@
 {
   "name": "wave-path",
-  "version": "3.2.0",
-  "description": "Multi-layered SVG shape overlays that are dynamically generated with adjustable properties are used in creating transitions in SPA or for designing drawer menus",
-  "author": "Maxim <m@nilmuse.com>",
+  "version": "3.2.1",
+  "description": "Animated SVG wave overlays for page transitions, menus, and interactive interfaces.",
+  "author": "Max Gordeev <m@nilmuse.com>",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -69,11 +69,12 @@
   },
   "keywords": [
     "svg",
-    "path",
-    "wave",
-    "overlay",
-    "transition",
-    "animation",
+    "svg-animation",
+    "wave-animation",
+    "svg-path",
+    "path-animation",
+    "page-transition",
+    "shape-overlay",
     "bezier"
   ]
 }
