@@ -1,8 +1,8 @@
 {
   "name": "wave-path",
-  "version": "3.2.1",
+  "version": "3.2.2",
   "description": "Animated SVG wave overlays for page transitions, menus, and interactive interfaces.",
-  "author": "Max Gordeev <m@nilmuse.com>",
+  "author": "Max Efremov <m@nilmuse.com>",
   "license": "MIT",
   "repository": {
     "type": "git",
